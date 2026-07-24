@@ -1,115 +1,485 @@
-#include "ui.h"
-#include "lv_timer.h"
+#include "lvgl_page_manager.h"
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+#if defined(LV_PM_PLATFORM_RTTHREAD)
+extern rt_err_t littlevgl2rtt_init(const char *name);
+#elif defined(LV_PM_PLATFORM_ESP_IDF) || defined(LV_PM_PLATFORM_ARDUINO)
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#if defined(LV_PM_PLATFORM_ESP_IDF)
+#include "esp_log.h"
+#endif
+#if defined(LV_PM_PLATFORM_ARDUINO)
+#include <Arduino.h>
+#endif
+#endif
+
+#if defined(LV_PM_PLATFORM_RTTHREAD)
+#define LV_PM_LOGE(...) log_e(__VA_ARGS__)
+#define LV_PM_LOGD(...) log_d(__VA_ARGS__)
+#elif defined(LV_PM_PLATFORM_ESP_IDF)
+static const char *LV_PM_TAG = "lv_page_mgr";
+#define LV_PM_LOGE(...) ESP_LOGE(LV_PM_TAG, __VA_ARGS__)
+#define LV_PM_LOGD(...) ESP_LOGD(LV_PM_TAG, __VA_ARGS__)
+#elif defined(LV_PM_PLATFORM_ARDUINO)
+#define LV_PM_LOGE(...)                    \
+    do                                     \
+    {                                      \
+        Serial.printf("[E] " __VA_ARGS__); \
+        Serial.println();                  \
+    } while (0)
+#define LV_PM_LOGD(...)                    \
+    do                                     \
+    {                                      \
+        Serial.printf("[D] " __VA_ARGS__); \
+        Serial.println();                  \
+    } while (0)
+#else
+#define LV_PM_LOGE(...) ((void)0)
+#define LV_PM_LOGD(...) ((void)0)
+#endif
+
+#ifndef LV_PM_TASK_STACK_SIZE
+#define LV_PM_TASK_STACK_SIZE (8 * 1024)
+#endif
+
+#ifndef LV_PM_TASK_PRIORITY
+#if defined(LV_PM_PLATFORM_RTTHREAD) && defined(RT_THREAD_PRIORITY_HIGH)
+#define LV_PM_TASK_PRIORITY RT_THREAD_PRIORITY_HIGH
+#else
+#define LV_PM_TASK_PRIORITY 5
+#endif
+#endif
+
+#ifndef LV_PM_TASK_TICK
+#define LV_PM_TASK_TICK 10
+#endif
+
+typedef uintptr_t ui_msg_t;
+
+#if defined(LV_PM_PLATFORM_RTTHREAD)
+typedef rt_thread_t ui_thread_t;
+typedef rt_mutex_t ui_mutex_t;
+typedef rt_mailbox_t ui_queue_t;
+typedef rt_tick_t ui_tick_t;
+#elif defined(LV_PM_PLATFORM_ESP_IDF) || defined(LV_PM_PLATFORM_ARDUINO)
+typedef TaskHandle_t ui_thread_t;
+typedef SemaphoreHandle_t ui_mutex_t;
+typedef QueueHandle_t ui_queue_t;
+typedef TickType_t ui_tick_t;
+#else
+typedef void *ui_thread_t;
+typedef void *ui_mutex_t;
+typedef void *ui_queue_t;
+typedef uint32_t ui_tick_t;
+#endif
+
+#if defined(LVGL_VERSION_MAJOR) && (LVGL_VERSION_MAJOR >= 8)
+#define UI_LVGL_HANDLER lv_timer_handler
+#else
+#define UI_LVGL_HANDLER lv_task_handler
+#endif
+
+#define UI_QUEUE_SIZE 10
+#define UI_MSG_TYPE_SHIFT 16
+#define UI_MSG_TYPE_MASK 0xffff0000UL
+#define UI_MSG_DATA_MASK 0x0000ffffUL
+
+typedef enum
+{
+    UI_MSG_NONE = 0,
+    UI_MSG_PAGE_SWITCH = 1,
+} ui_msg_type_t;
+
+static rt_err_t platform_display_init(void);
+static ui_queue_t platform_queue_create(void);
+static rt_err_t platform_queue_send(ui_queue_t queue, ui_msg_t msg);
+static rt_err_t platform_queue_recv(ui_queue_t queue, ui_msg_t *msg);
+static ui_mutex_t platform_mutex_create(const char *name);
+static void platform_mutex_lock(ui_mutex_t mutex);
+static void platform_mutex_unlock(ui_mutex_t mutex);
+static ui_thread_t platform_thread_create(void (*entry)(void *), void *parameter);
+static void platform_thread_start(ui_thread_t thread);
+static bool platform_is_current_thread(ui_thread_t thread);
+static ui_tick_t platform_tick_get(void);
+static uint32_t platform_tick_to_ms(ui_tick_t tick);
+static void platform_delay_ms(uint32_t ms);
 
 static void lvgl_task_entry(void *parameter);
-
 static void menu_app_ui_init(void);
-static void switch_to_page(Page *page);
-static void page_on_enter(Page *page);
-static void page_on_leave(Page *page);
-static void page_on_destroy(Page *page);
-
+static rt_err_t switch_to_page_internal(PageType id);
+static void page_on_enter_default(Page *page);
+static void page_on_leave_default(Page *page);
+static void page_on_destroy_default(Page *page);
 static void start_page_on_create(Page *page);
+static void gesture_event_cb(lv_event_t *e);
+static void timer_manager_callback(lv_timer_t *timer);
+static void process_ui_messages(void);
 
 static lv_obj_t *create_info_card(lv_obj_t *parent, const char *title, const char *value, lv_coord_t x, lv_coord_t y);
-static void gesture_event_cb(lv_event_t *e);
 
-/*********anim***********/
 static void anim_size_width_cb(void *var, int32_t v);
 static void anim_size_height_cb(void *var, int32_t v);
 static void anim_x_cb(void *var, int32_t v);
 static void anim_y_cb(void *var, int32_t v);
-static void delete_obj_timer_cb(lv_timer_t *timer);
 static void anim_zoom(lv_obj_t *obj, uint32_t duration, uint32_t start_width, uint32_t end_width, uint32_t start_height, uint32_t end_height);
 static void anim_height(lv_obj_t *obj, uint32_t duration, uint32_t start_height, uint32_t end_height);
 static void anim_y(lv_obj_t *obj, uint32_t duration, uint32_t start_y, uint32_t end_y);
 static void anim_x(lv_obj_t *obj, uint32_t duration, uint32_t start_x, uint32_t end_x);
 
-/*********timer************/
-static void timer_manager_callback(lv_timer_t *timer);
+#if defined(LV_PM_PLATFORM_RTTHREAD)
+static rt_err_t platform_display_init(void)
+{
+#if defined(LV_PM_SKIP_DISPLAY_INIT)
+    return RT_EOK;
+#else
+    return littlevgl2rtt_init("lcd");
+#endif
+}
 
-/**********object***********/
+static ui_queue_t platform_queue_create(void)
+{
+    return rt_mb_create("ui_mb", UI_QUEUE_SIZE, RT_IPC_FLAG_FIFO);
+}
+
+static rt_err_t platform_queue_send(ui_queue_t queue, ui_msg_t msg)
+{
+    return rt_mb_send(queue, (rt_ubase_t)msg);
+}
+
+static rt_err_t platform_queue_recv(ui_queue_t queue, ui_msg_t *msg)
+{
+    rt_ubase_t raw = 0;
+    rt_err_t ret = rt_mb_recv(queue, &raw, 0);
+    if (ret == RT_EOK && msg != RT_NULL)
+    {
+        *msg = (ui_msg_t)raw;
+    }
+    return ret;
+}
+
+static ui_mutex_t platform_mutex_create(const char *name)
+{
+    return rt_mutex_create(name, RT_IPC_FLAG_FIFO);
+}
+
+static void platform_mutex_lock(ui_mutex_t mutex)
+{
+    if (mutex != RT_NULL)
+    {
+        rt_mutex_take(mutex, RT_WAITING_FOREVER);
+    }
+}
+
+static void platform_mutex_unlock(ui_mutex_t mutex)
+{
+    if (mutex != RT_NULL)
+    {
+        rt_mutex_release(mutex);
+    }
+}
+
+static ui_thread_t platform_thread_create(void (*entry)(void *), void *parameter)
+{
+    return rt_thread_create("lvgl_task", entry, parameter, LV_PM_TASK_STACK_SIZE, LV_PM_TASK_PRIORITY, LV_PM_TASK_TICK);
+}
+
+static void platform_thread_start(ui_thread_t thread)
+{
+    if (thread != RT_NULL)
+    {
+        rt_thread_startup(thread);
+    }
+}
+
+static bool platform_is_current_thread(ui_thread_t thread)
+{
+    return (thread != RT_NULL && rt_thread_self() == thread);
+}
+
+static ui_tick_t platform_tick_get(void)
+{
+    return rt_tick_get();
+}
+
+static uint32_t platform_tick_to_ms(ui_tick_t tick)
+{
+    return (uint32_t)(((uint64_t)tick * 1000ULL) / RT_TICK_PER_SECOND);
+}
+
+static void platform_delay_ms(uint32_t ms)
+{
+    rt_thread_mdelay(ms);
+}
+
+#elif defined(LV_PM_PLATFORM_ESP_IDF) || defined(LV_PM_PLATFORM_ARDUINO)
+static rt_err_t platform_display_init(void)
+{
+#if defined(LV_PM_CALL_LV_INIT)
+    lv_init();
+#endif
+    return RT_EOK;
+}
+
+static ui_queue_t platform_queue_create(void)
+{
+    return xQueueCreate(UI_QUEUE_SIZE, sizeof(ui_msg_t));
+}
+
+static rt_err_t platform_queue_send(ui_queue_t queue, ui_msg_t msg)
+{
+    return (queue != NULL && xQueueSend(queue, &msg, 0) == pdPASS) ? RT_EOK : -RT_ERROR;
+}
+
+static rt_err_t platform_queue_recv(ui_queue_t queue, ui_msg_t *msg)
+{
+    return (queue != NULL && msg != NULL && xQueueReceive(queue, msg, 0) == pdPASS) ? RT_EOK : -RT_ERROR;
+}
+
+static ui_mutex_t platform_mutex_create(const char *name)
+{
+    (void)name;
+    return xSemaphoreCreateRecursiveMutex();
+}
+
+static void platform_mutex_lock(ui_mutex_t mutex)
+{
+    if (mutex != NULL)
+    {
+        xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
+    }
+}
+
+static void platform_mutex_unlock(ui_mutex_t mutex)
+{
+    if (mutex != NULL)
+    {
+        xSemaphoreGiveRecursive(mutex);
+    }
+}
+
+static ui_thread_t platform_thread_create(void (*entry)(void *), void *parameter)
+{
+    TaskHandle_t handle = NULL;
+    BaseType_t ok = xTaskCreate(entry, "lvgl_task", LV_PM_TASK_STACK_SIZE, parameter, LV_PM_TASK_PRIORITY, &handle);
+    return (ok == pdPASS) ? handle : NULL;
+}
+
+static void platform_thread_start(ui_thread_t thread)
+{
+    (void)thread;
+}
+
+static bool platform_is_current_thread(ui_thread_t thread)
+{
+    return (thread != NULL && xTaskGetCurrentTaskHandle() == thread);
+}
+
+static ui_tick_t platform_tick_get(void)
+{
+    return xTaskGetTickCount();
+}
+
+static uint32_t platform_tick_to_ms(ui_tick_t tick)
+{
+    return (uint32_t)pdTICKS_TO_MS(tick);
+}
+
+static void platform_delay_ms(uint32_t ms)
+{
+    vTaskDelay(pdMS_TO_TICKS(ms));
+}
+
+#else
+static rt_err_t platform_display_init(void) { return RT_EOK; }
+static ui_queue_t platform_queue_create(void) { return RT_NULL; }
+static rt_err_t platform_queue_send(ui_queue_t queue, ui_msg_t msg)
+{
+    (void)queue;
+    (void)msg;
+    return -RT_ERROR;
+}
+static rt_err_t platform_queue_recv(ui_queue_t queue, ui_msg_t *msg)
+{
+    (void)queue;
+    (void)msg;
+    return -RT_ERROR;
+}
+static ui_mutex_t platform_mutex_create(const char *name)
+{
+    (void)name;
+    return RT_NULL;
+}
+static void platform_mutex_lock(ui_mutex_t mutex) { (void)mutex; }
+static void platform_mutex_unlock(ui_mutex_t mutex) { (void)mutex; }
+static ui_thread_t platform_thread_create(void (*entry)(void *), void *parameter)
+{
+    (void)entry;
+    (void)parameter;
+    return RT_NULL;
+}
+static void platform_thread_start(ui_thread_t thread) { (void)thread; }
+static bool platform_is_current_thread(ui_thread_t thread)
+{
+    (void)thread;
+    return false;
+}
+static ui_tick_t platform_tick_get(void) { return 0; }
+static uint32_t platform_tick_to_ms(ui_tick_t tick) { return tick; }
+static void platform_delay_ms(uint32_t ms) { (void)ms; }
+#endif
+
 Page page_list[PAGE_SIZE] = {
     [PAGE_START] = {
         .id = PAGE_START,
-        .app_id = -1,
+        .app_id = APP_SIZE,
         .name = "Start Page",
-        .page_timer = NULL,
-        .timer_interval = 0,
+        .timer_interval_ms = 0,
         .on_create = start_page_on_create,
-        .on_enter = page_on_enter,
-        .on_leave = page_on_leave,
-        .on_destroy = page_on_destroy,
         .is_created = false,
     },
 };
 
-Page *current_page = NULL;
-Page *last_page = NULL;
-static rt_thread_t lvgl_task = RT_NULL;
-
+static Page *current_page = RT_NULL;
+static Page *last_page = RT_NULL;
+static ui_thread_t lvgl_task = RT_NULL;
+static ui_queue_t lvgl_mb = RT_NULL;
+static ui_mutex_t lvgl_mutex = RT_NULL;
+static ui_mutex_t page_mutex = RT_NULL;
 static lv_style_t screen_style;
+static device_switch_t device_switch = {0};
 
-device_switch_t device_switch = {0};
+static bool is_lvgl_thread(void)
+{
+    return platform_is_current_thread(lvgl_task);
+}
 
-#define UI_QUEUE_SIZE 10
-rt_mailbox_t lvgl_mb = RT_NULL;
-static rt_mutex_t lvgl_mutex = RT_NULL;
-static rt_mutex_t page_mutex = RT_NULL;
+static void page_lock(void)
+{
+    if (page_mutex != RT_NULL)
+    {
+        platform_mutex_lock(page_mutex);
+    }
+}
+
+static void page_unlock(void)
+{
+    if (page_mutex != RT_NULL)
+    {
+        platform_mutex_unlock(page_mutex);
+    }
+}
+
+void ui_lock(void)
+{
+    if (lvgl_mutex != RT_NULL && !is_lvgl_thread())
+    {
+        platform_mutex_lock(lvgl_mutex);
+    }
+}
+
+void ui_unlock(void)
+{
+    if (lvgl_mutex != RT_NULL && !is_lvgl_thread())
+    {
+        platform_mutex_unlock(lvgl_mutex);
+    }
+}
 
 rt_err_t ui_init(void)
 {
-    rt_err_t ret = RT_EOK;
-
-    /* 初始化LVGL */
-    ret = littlevgl2rtt_init("lcd");
+    rt_err_t ret = platform_display_init();
     if (ret != RT_EOK)
     {
         return ret;
     }
 
-    lvgl_mb = rt_mb_create("ui_mb", UI_QUEUE_SIZE, RT_IPC_FLAG_FIFO); // 创建一个消息队列
+    lvgl_mb = platform_queue_create();
     if (lvgl_mb == RT_NULL)
     {
         return -RT_ERROR;
     }
 
-    lvgl_mutex = rt_mutex_create("lvgl_mutex", RT_IPC_FLAG_FIFO);
+    lvgl_mutex = platform_mutex_create("lvgl_mutex");
     if (lvgl_mutex == RT_NULL)
     {
-        log_e("Failed to create scroll mutex");
+        LV_PM_LOGE("Failed to create lvgl mutex");
         return -RT_ERROR;
     }
 
-    page_mutex = rt_mutex_create("page_mutex", RT_IPC_FLAG_FIFO);
+    page_mutex = platform_mutex_create("page_mutex");
     if (page_mutex == RT_NULL)
     {
-        log_e("Failed to create scroll mutex");
+        LV_PM_LOGE("Failed to create page mutex");
         return -RT_ERROR;
     }
 
-    lvgl_task = rt_thread_create("lvgl_task", lvgl_task_entry, RT_NULL, 8 * 1024, RT_THREAD_PRIORITY_HIGH, 10);
-    if (lvgl_task != RT_NULL)
-    {
-        rt_thread_startup(lvgl_task);
-    }
+    ui_lock();
     menu_app_ui_init();
-    return ret;
+    ui_unlock();
+
+    lvgl_task = platform_thread_create(lvgl_task_entry, RT_NULL);
+    if (lvgl_task == RT_NULL)
+    {
+        return -RT_ERROR;
+    }
+
+    platform_thread_start(lvgl_task);
+    return RT_EOK;
 }
 
 static void lvgl_task_entry(void *parameter)
 {
-    rt_uint32_t ms;
+    (void)parameter;
+
     while (1)
     {
-        rt_mutex_take(lvgl_mutex, RT_WAITING_FOREVER);
-        ms = lv_task_handler();
-        rt_mutex_release(lvgl_mutex);
-        rt_thread_mdelay(ms);
+        platform_mutex_lock(lvgl_mutex);
+        process_ui_messages();
+        uint32_t delay_ms = UI_LVGL_HANDLER();
+        platform_mutex_unlock(lvgl_mutex);
+
+        if (delay_ms < 2)
+        {
+            delay_ms = 2;
+        }
+        else if (delay_ms > 20)
+        {
+            delay_ms = 20;
+        }
+        platform_delay_ms(delay_ms);
     }
 }
 
-/**********page init***********/
+static void process_ui_messages(void)
+{
+    if (lvgl_mb == RT_NULL)
+    {
+        return;
+    }
+
+    ui_msg_t msg = 0;
+    while (platform_queue_recv(lvgl_mb, &msg) == RT_EOK)
+    {
+        ui_msg_type_t type = (ui_msg_type_t)((msg & UI_MSG_TYPE_MASK) >> UI_MSG_TYPE_SHIFT);
+        uint16_t data = (uint16_t)(msg & UI_MSG_DATA_MASK);
+
+        switch (type)
+        {
+        case UI_MSG_PAGE_SWITCH:
+            switch_to_page_internal((PageType)data);
+            break;
+        default:
+            break;
+        }
+    }
+}
+
 static void menu_app_ui_init(void)
 {
     lv_style_init(&screen_style);
@@ -118,208 +488,368 @@ static void menu_app_ui_init(void)
     lv_style_set_pad_all(&screen_style, 0);
     lv_style_set_opa(&screen_style, LV_OPA_COVER);
     lv_style_set_bg_color(&screen_style, lv_color_hex(LV_COLOR_THEME_BLACK));
-    lv_style_set_text_color(&screen_style, lv_color_hex(LV_COLOR_THEME_WIHTE));
+    lv_style_set_text_color(&screen_style, lv_color_hex(LV_COLOR_THEME_WHITE));
 
     current_page = &page_list[PAGE_START];
     last_page = &page_list[PAGE_START];
 
-    lv_timer_t *timer = lv_timer_create(timer_manager_callback, 10, NULL);
-    page_on_enter(&page_list[PAGE_START]);
+    lv_timer_create(timer_manager_callback, 10, NULL);
+    page_on_enter_default(&page_list[PAGE_START]);
 }
 
 static void timer_manager_callback(lv_timer_t *timer)
 {
-    static uint32_t last_tick = 0;
-    uint32_t current_tick = rt_tick_get();
-    uint32_t elapsed_ms = (current_tick - last_tick) * (1000 / RT_TICK_PER_SECOND);
+    static ui_tick_t last_tick = 0;
+    ui_tick_t current_tick = platform_tick_get();
 
-    if (elapsed_ms < 10)
-        return; // 最小间隔10ms
-
-    rt_mutex_take(page_mutex, RT_WAITING_FOREVER);
-    Page *page = current_page;
-
-    if (current_page == NULL)
+    if (last_tick == 0)
     {
-        rt_mutex_release(page_mutex);
         last_tick = current_tick;
         return;
     }
 
-    if (page->page_timer && page->timer_interval > 0 && page->is_created)
+    uint32_t elapsed_ms = platform_tick_to_ms(current_tick - last_tick);
+    if (elapsed_ms < 10)
     {
-        page->timer_counter += elapsed_ms;
-        if (page->timer_counter >= page->timer_interval)
-        {
-            page->timer_counter = 0;
-            if (current_page && current_page->id == page->id)
-            {
-                page->page_timer(timer);
-            }
-        }
+        return;
     }
     last_tick = current_tick;
-    rt_mutex_release(page_mutex);
+
+    Page *page = RT_NULL;
+    bool should_fire = false;
+
+    page_lock();
+    page = current_page;
+    uint32_t interval_ms = 0;
+    if (page != RT_NULL)
+    {
+        interval_ms = page->timer_interval_ms ? page->timer_interval_ms : page->timer_interval;
+    }
+
+    if (page != RT_NULL && page->page_timer != RT_NULL && interval_ms > 0 && page->is_created)
+    {
+        page->timer_counter_ms += elapsed_ms;
+        page->timer_counter = page->timer_counter_ms;
+        if (page->timer_counter_ms >= interval_ms)
+        {
+            page->timer_counter_ms = 0;
+            page->timer_counter = 0;
+            should_fire = true;
+        }
+    }
+    page_unlock();
+
+    if (should_fire && page != RT_NULL && page == current_page)
+    {
+        page->page_timer(page);
+    }
+
+    (void)timer;
 }
 
 static void start_page_on_create(Page *page)
 {
-    log_d("start_page_on_create\n");
+    LV_PM_LOGD("start_page_on_create: %d", page ? page->id : -1);
 }
 
-/**********page manger***********/
-static void page_on_enter(Page *page)
+rt_err_t ui_page_register(const Page *page)
 {
-    log_d("page_on_enter: %d\n", page->id);
-    if (!page)
-        return;
+    if (page == RT_NULL || page->id >= PAGE_SIZE)
+    {
+        return -RT_EINVAL;
+    }
 
-    if (page->is_created == false)
+    page_lock();
+    page_list[page->id] = *page;
+    page_list[page->id].root = RT_NULL;
+    page_list[page->id].group = RT_NULL;
+    page_list[page->id].timer = RT_NULL;
+    page_list[page->id].last_root = RT_NULL;
+    page_list[page->id].last_group_obj = RT_NULL;
+    page_list[page->id].is_created = false;
+    page_list[page->id].timer_counter_ms = 0;
+    page_list[page->id].timer_counter = 0;
+    page_unlock();
+
+    return RT_EOK;
+}
+
+Page *ui_page_get(PageType id)
+{
+    if (id >= PAGE_SIZE)
+    {
+        return RT_NULL;
+    }
+    return &page_list[id];
+}
+
+Page *ui_page_get_current(void)
+{
+    return current_page;
+}
+
+rt_err_t ui_page_switch(PageType id)
+{
+    rt_err_t ret;
+
+    ui_lock();
+    ret = switch_to_page_internal(id);
+    ui_unlock();
+
+    return ret;
+}
+
+rt_err_t ui_page_switch_async(PageType id)
+{
+    if (id >= PAGE_SIZE || lvgl_mb == RT_NULL)
+    {
+        return -RT_EINVAL;
+    }
+
+    ui_msg_t msg = (((ui_msg_t)UI_MSG_PAGE_SWITCH) << UI_MSG_TYPE_SHIFT) | (ui_msg_t)id;
+    return platform_queue_send(lvgl_mb, msg);
+}
+
+rt_err_t ui_page_destroy(PageType id)
+{
+    if (id >= PAGE_SIZE)
+    {
+        return -RT_EINVAL;
+    }
+
+    ui_lock();
+    Page *page = &page_list[id];
+    if (page == current_page)
+    {
+        ui_unlock();
+        return -RT_EBUSY;
+    }
+
+    page_on_destroy_default(page);
+    ui_unlock();
+
+    return RT_EOK;
+}
+
+static void page_on_enter_default(Page *page)
+{
+    if (page == RT_NULL)
+    {
+        return;
+    }
+
+    LV_PM_LOGD("page_on_enter: %d", page->id);
+
+    if (!page->is_created)
     {
         page->root = lv_obj_create(NULL);
-        lv_obj_add_style(page->root, &screen_style, 0);
-        lv_obj_add_event_cb(page->root, gesture_event_cb, LV_EVENT_GESTURE, (void *)(uintptr_t)page->id);
-        page->group = lv_group_create();
-        lv_group_set_wrap(page->group, false);
-        if (page->group_cb != NULL)
+        if (page->root == RT_NULL)
         {
-            lv_group_set_focus_cb(page->group, page->group_cb);
+            LV_PM_LOGE("Failed to create page root: %d", page->id);
+            return;
         }
 
-        page->on_create(page);
+        lv_obj_add_style(page->root, &screen_style, 0);
+        lv_obj_add_event_cb(page->root, gesture_event_cb, LV_EVENT_GESTURE, (void *)(uintptr_t)page->id);
+
+        page->group = lv_group_create();
+        if (page->group != RT_NULL)
+        {
+            lv_group_set_wrap(page->group, false);
+            if (page->group_cb != RT_NULL)
+            {
+                lv_group_set_focus_cb(page->group, page->group_cb);
+            }
+        }
+
+        if (page->on_create != RT_NULL)
+        {
+            page->on_create(page);
+        }
+
         page->is_created = true;
+        page->timer_counter_ms = 0;
         page->timer_counter = 0;
     }
 
     if (page->id == PAGE_START)
     {
-        lv_scr_load(page->root);
+        lv_screen_load(page->root);
     }
     else
     {
-        lv_scr_load_anim(page->root, LV_SCR_LOAD_ANIM_FADE_ON, 300, 0, false);
+        lv_screen_load_anim(page->root, LV_SCR_LOAD_ANIM_FADE_ON, 100, 0, false);
+        // lv_screen_load(page->root);
+    }
+
+    if (page->on_enter != RT_NULL)
+    {
+        page->on_enter(page);
     }
 }
 
-static void page_on_leave(Page *page)
+static void page_on_leave_default(Page *page)
 {
-    if (!page)
-        return;
-    log_d("page_on_leave: %d\n", page->id);
-    if (page->id < PAGE_SIZE)
+    if (page == RT_NULL)
     {
-        if (page->root)
-        {
-            lv_obj_clean(page->root); // 清空页面内容
-        }
-        if (page->group)
-        {
-            lv_group_remove_all_objs(page->group);
-        }
+        return;
     }
 
+    LV_PM_LOGD("page_on_leave: %d", page->id);
+
+    if (page->group != RT_NULL)
+    {
+        page->last_group_obj = lv_group_get_focused(page->group);
+    }
+
+    page->timer_counter_ms = 0;
+    page->timer_counter = 0;
+
+    if (page->on_leave != RT_NULL)
+    {
+        page->on_leave(page);
+    }
+}
+
+static void page_on_destroy_default(Page *page)
+{
+    if (page == RT_NULL)
+    {
+        return;
+    }
+
+    LV_PM_LOGD("page_on_destroy: %d", page->id);
+
+    if (page->on_destroy != RT_NULL && page->on_destroy != page_on_destroy_default)
+    {
+        page->on_destroy(page);
+    }
+
+    if (page->timer != RT_NULL)
+    {
+        lv_timer_del(page->timer);
+        page->timer = RT_NULL;
+    }
+
+    if (page->group != RT_NULL)
+    {
+        lv_group_del(page->group);
+        page->group = RT_NULL;
+    }
+
+    if (page->root != RT_NULL)
+    {
+        lv_obj_del(page->root);
+        page->root = RT_NULL;
+    }
+
+    page->is_created = false;
+    page->timer_counter_ms = 0;
     page->timer_counter = 0;
 }
 
-static void page_on_destroy(Page *page)
+static rt_err_t switch_to_page_internal(PageType id)
 {
-    if (page->root)
+    if (id >= PAGE_SIZE)
     {
-        lv_obj_del(page->root); // 销毁LVGL容器
-        page->root = NULL;
-        page->is_created = false;
+        return -RT_EINVAL;
     }
 
-    if (page->timer)
+    Page *next = &page_list[id];
+    if (next->id != id || next->id >= PAGE_SIZE)
     {
-        lv_timer_del(page->timer); // 停止定时器
-        page->timer = NULL;
+        return -RT_EINVAL;
     }
 
-    if (page->group)
+    page_lock();
+
+    if (current_page == next)
     {
-        lv_group_del(page->group);
-        page->group = NULL;
+        page_unlock();
+        return RT_EOK;
     }
+
+    Page *prev = current_page;
+    last_page = prev;
+    current_page = next;
+
+    LV_PM_LOGD("switch_to_page: %d -> %d", prev ? prev->id : -1, next->id);
+
+    page_unlock();
+
+    if (prev != RT_NULL)
+    {
+        page_on_leave_default(prev);
+    }
+
+    page_on_enter_default(next);
+    return RT_EOK;
 }
 
-static void switch_to_page(Page *page)
+static GestureDirection gesture_from_lvgl(void)
 {
-    if (page->id < 0 || page->id >= PAGE_SIZE)
+#if defined(LV_DIR_LEFT)
+    lv_indev_t *indev = lv_indev_active();
+    if (indev == RT_NULL)
+    {
+        return GESTURE_NONE;
+    }
+
+    lv_dir_t dir = lv_indev_get_gesture_dir(indev);
+    if (dir == LV_DIR_LEFT)
+    {
+        return GESTURE_LEFT;
+    }
+    if (dir == LV_DIR_RIGHT)
+    {
+        return GESTURE_RIGHT;
+    }
+    if (dir == LV_DIR_TOP)
+    {
+        return GESTURE_UP;
+    }
+    if (dir == LV_DIR_BOTTOM)
+    {
+        return GESTURE_DOWN;
+    }
+#endif
+    return GESTURE_NONE;
+}
+
+static void gesture_event_cb(lv_event_t *e)
+{
+    uintptr_t id = (uintptr_t)lv_event_get_user_data(e);
+    Page *page = ui_page_get((PageType)id);
+    if (page == RT_NULL || page->on_gesture == RT_NULL)
+    {
         return;
-
-    rt_mutex_take(page_mutex, RT_WAITING_FOREVER);
-    last_page = current_page;
-    current_page = page;
-    log_d("switch_to_page: %d->%d\n", last_page->id, current_page->id);
-
-    if (last_page->on_leave)
-    {
-        last_page->on_leave(last_page);
     }
 
-    if (current_page->on_enter)
+    GestureDirection direction = gesture_from_lvgl();
+    if (direction != GESTURE_NONE)
     {
-        current_page->on_enter(current_page);
+        page->on_gesture(page, direction);
     }
-
-    rt_mutex_release(page_mutex);
 }
 
-static lv_obj_t *create_info_card(lv_obj_t *parent, const char *title, const char *value, lv_coord_t x, lv_coord_t y)
-{
-    // 创建卡片容器
-    lv_obj_t *card = lv_obj_create(parent);
-    lv_obj_set_size(card, 160, 60);
-    lv_obj_set_pos(card, x, y);
-    lv_obj_set_style_bg_color(card, lv_color_hex(LV_COLOR_THEME_DIM_GRAY), 0);
-    lv_obj_set_style_radius(card, 10, 0);
-    lv_obj_set_style_border_width(card, 0, 0);
-    lv_obj_set_style_pad_all(card, 0, 0);
-    lv_obj_set_scrollbar_mode(card, LV_SCROLLBAR_MODE_OFF);
-
-    // 创建标题标签
-    lv_obj_t *title_label = lv_label_create(card);
-    lv_obj_align(title_label, LV_ALIGN_TOP_MID, 0, 5);
-    lv_label_set_text(title_label, title);
-    lv_obj_set_style_text_font(title_label, &lv_font_montserrat_16, 0);
-    lv_obj_set_style_text_color(title_label, lv_color_hex(LV_COLOR_THEME_GRAY), 0);
-
-    // 创建值标签
-    lv_obj_t *value_label = lv_label_create(card);
-    lv_obj_align(value_label, LV_ALIGN_BOTTOM_MID, 0, -10);
-    lv_label_set_text(value_label, value);
-    lv_obj_set_style_text_font(value_label, &lv_font_montserrat_20, 0);
-    lv_obj_set_style_text_color(value_label, lv_color_hex(LV_COLOR_THEME_WIHTE), 0);
-
-    return card;
-}
-
-/*********anim***********/
 static void anim_size_width_cb(void *var, int32_t v)
 {
-    lv_obj_set_width(var, v);
+    lv_obj_set_width((lv_obj_t *)var, v);
 }
 
 static void anim_size_height_cb(void *var, int32_t v)
 {
-    lv_obj_set_height(var, v);
+    lv_obj_set_height((lv_obj_t *)var, v);
 }
 
 static void anim_x_cb(void *var, int32_t v)
 {
-    lv_obj_set_x(var, v);
+    lv_obj_set_x((lv_obj_t *)var, v);
 }
 
 static void anim_y_cb(void *var, int32_t v)
 {
-    lv_obj_set_y(var, v);
-}
-
-static void delete_obj_timer_cb(lv_timer_t *timer)
-{
-    Page *page = (Page *)lv_timer_get_user_data(timer);
-    page_on_destroy(page);
+    lv_obj_set_y((lv_obj_t *)var, v);
 }
 
 static void anim_zoom(lv_obj_t *obj, uint32_t duration, uint32_t start_width, uint32_t end_width, uint32_t start_height, uint32_t end_height)
